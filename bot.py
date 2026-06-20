@@ -157,17 +157,19 @@ class States(StatesGroup):
     waiting_source = State()
 
 convert_queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
+NUM_WORKERS = 2  # Kaggle GPU T4 x2 — bir vaqtda 2 ta konversiya
 
-async def queue_worker():
+async def queue_worker(worker_id: int):
+    print(f"[LOG] Worker #{worker_id} ishga tushdi")
     while True:
         job = await convert_queue.get()
         try:
-            await process_conversion(*job)
+            await process_conversion(*job, gpu_id=worker_id)
         except Exception as e:
-            print(f"[LOG] queue_worker xato: {e}")
+            print(f"[LOG] queue_worker#{worker_id} xato: {e}")
             if ADMIN_ID:
                 try:
-                    await bot.send_message(ADMIN_ID, f"⚠️ queue_worker xato:\n{e}")
+                    await bot.send_message(ADMIN_ID, f"⚠️ Worker#{worker_id} xato:\n{e}")
                 except Exception:
                     pass
         finally:
@@ -353,10 +355,20 @@ async def receive_target(message: Message, state: FSMContext):
         await message.answer(f"✂️ {duration:.0f}s ekan — {MAX_TARGET_SECONDS}s tozalanmoqda...")
         data = extract_best_segment(data, MAX_TARGET_SECONDS)
         fmt = "ogg"
+        duration = MAX_TARGET_SECONDS
+
+    if duration < 30:
+        quality_note = (
+            f"⚠️ Ovoz {duration:.0f}s ekan — 30s dan kam.\n"
+            "Natija unchalik o'xshamasligi mumkin. Yaxshiroq natija uchun "
+            "30s dan uzunroq, toza ovoz yuborganingiz ma'qul."
+        )
+    else:
+        quality_note = f"✅ Ovoz {duration:.0f}s — yetarlicha uzun, natija haqqoniy bo'ladi!"
 
     user_store[message.from_user.id] = data
     user_formats[message.from_user.id] = fmt
-    await message.answer("✅ Saqlandi! Endi o'zingiz gapirib yuboring:")
+    await message.answer(f"{quality_note}\n\n✅ Saqlandi! Endi o'zingiz gapirib yuboring:")
     await state.set_state(States.waiting_source)
 
 @dp.message(States.waiting_target)
@@ -368,7 +380,7 @@ async def receive_source(message: Message, state: FSMContext):
     user_id = message.from_user.id
 
     current_usage = await get_usage(user_id)
-    if current_usage >= MAX_USES_PER_USER:
+    if user_id != ADMIN_ID and current_usage >= MAX_USES_PER_USER:
         reset_time = await get_reset_time(user_id)
         if reset_time:
             await message.answer(
@@ -443,11 +455,11 @@ async def notify_admin(text: str):
     if not ADMIN_ID:
         return
     try:
-        await bot.send_message(ADMIN_ID, text)
+        await bot.send_message(ADMIN_ID, text, disable_web_page_preview=True)
     except Exception as e:
         print(f"[LOG] admin'ga xabar yuborib bo'lmadi: {e}")
 
-async def process_conversion(message, user_id, source_data, source_fmt, target_data, target_fmt):
+async def process_conversion(message, user_id, source_data, source_fmt, target_data, target_fmt, gpu_id=0):
     try:
         loop = asyncio.get_running_loop()
         response = await loop.run_in_executor(None, lambda: requests.post(
@@ -456,38 +468,30 @@ async def process_conversion(message, user_id, source_data, source_fmt, target_d
                 "source": (f"source.{source_fmt}", source_data, f"audio/{source_fmt}"),
                 "target": (f"target.{target_fmt}", target_data, f"audio/{target_fmt}"),
             },
-            timeout=300
+            data={"gpu_id": str(gpu_id)},
+            timeout=600
         ))
         if response.status_code == 200:
             voice_file = BufferedInputFile(response.content, filename="result.ogg")
             await message.answer_voice(voice=voice_file)
             remaining = MAX_USES_PER_USER - await get_usage(user_id)
-            if remaining > 0:
+            if user_id == ADMIN_ID:
+                await message.answer("✅ Tayyor! (Admin: limitsiz)\nYana ishlatish uchun /start bosing.")
+            elif remaining > 0:
                 await message.answer(f"✅ Tayyor! Yana {remaining} marta bor.\nYana ishlatish uchun /start bosing.")
             else:
                 await message.answer("✅ Tayyor! Limit tugadi.")
         else:
             await decrement_usage(user_id)
             await message.answer("⏰ Bot hozir band. Ish vaqti: 08:00–23:00. Keling shu payt! 🙏")
-            try:
-                error_detail = response.text[:300]
-            except Exception:
-                error_detail = "noma'lum"
-            await notify_admin(
-                f"⚠️ API xato (status {response.status_code})\n"
-                f"User ID: {user_id}\n"
-                f"Detail: {error_detail}"
-            )
+            print(f"[LOG] API xato (status {response.status_code}) User ID: {user_id}")
+            await notify_admin(f"⚠️ Bot band bo'lib qoldi.\nUser ID: {user_id}")
 
     except Exception as e:
         print(f"[LOG] xato: {e}")
         await decrement_usage(user_id)
         await message.answer("⏰ Bot hozir band. Ish vaqti: 08:00–23:00. Keling shu payt! 🙏")
-        await notify_admin(
-            f"⚠️ Konvertatsiya xatosi\n"
-            f"User ID: {user_id}\n"
-            f"Xato: {e}"
-        )
+        await notify_admin(f"⚠️ Bot band bo'lib qoldi.\nUser ID: {user_id}")
 
 @dp.message(States.waiting_source)
 async def reject_source(message: Message):
@@ -503,7 +507,8 @@ async def cancel(message: Message, state: FSMContext):
 async def main():
     print("Bot ishlamoqda...")
     await bot.delete_webhook(drop_pending_updates=True)
-    asyncio.create_task(queue_worker())
+    for i in range(NUM_WORKERS):
+        asyncio.create_task(queue_worker(i))
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
